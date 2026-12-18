@@ -107,7 +107,7 @@ jobs:
         if: matrix.example == 'strimzi'
         run: |
           set -euo pipefail
-          helm upgrade --install strimzi oci://quay.io/strimzi-helm/strimzi-kafka-operator --version 0.45.0 --namespace strimzi --create-namespace --set watchAnyNamespace=true --wait --timeout 10m
+          helm upgrade --install strimzi oci://quay.io/strimzi-helm/strimzi-kafka-operator --version 1.4.0 --namespace strimzi --create-namespace --set watchAnyNamespace=true --wait --timeout 10m
           kubectl create namespace sim-kafka
           kubectl apply -f examples/runtime/strimzi/kafka.yaml
           kubectl -n sim-kafka wait kafka/kafka --for=condition=Ready --timeout=20m
@@ -182,6 +182,8 @@ jobs:
           kubectl -n honey logs daemonset/bob-daemon -c bob-daemon --tail=-1 > "$work/bob-daemon.log" 2>&1 || true
           kubectl -n "$NS" get runtimeprofiles.profiles.sbob -o yaml > "$work/runtimeprofiles.yaml" 2>&1 || true
           kubectl get pods -A -o wide || true
+          kubectl -n strimzi logs deployment/strimzi-cluster-operator --tail=80 || true
+          kubectl -n strimzi logs deployment/strimzi-cluster-operator --previous --tail=80 || true
           tail -n 100 "$work/bob-daemon.log" || true
 
       - name: Upload the result
