@@ -1,0 +1,17 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-perf
+  namespace: sim-kafka
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: kafka-perf
+          image: quay.io/strimzi/kafka:0.45.0-kafka-3.9.0
+          command:
+            - sh
+            - -c
+            - bin/kafka-topics.sh --bootstrap-server kafka-kafka-bootstrap:9092 --create --topic load --partitions 3 --replication-factor 1 && for c in lz4 zstd snappy gzip; do bin/kafka-producer-perf-test.sh --topic load --num-records 300000 --record-size 512 --throughput -1 --producer-props bootstrap.servers=kafka-kafka-bootstrap:9092 compression.type=$c || exit 1; done && bin/kafka-consumer-perf-test.sh --bootstrap-server kafka-kafka-bootstrap:9092 --topic load --messages 1200000 --timeout 120000

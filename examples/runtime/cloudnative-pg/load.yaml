@@ -1,0 +1,34 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pgbench
+  namespace: sim-cnpg
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: pgbench
+          image: docker.io/library/postgres:17
+          env:
+            - name: PGHOST
+              value: pg-rw
+            - name: PGDATABASE
+              value: app
+            - name: PGSSLMODE
+              value: require
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: pg-app
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pg-app
+                  key: password
+          command:
+            - sh
+            - -c
+            - pgbench -i -s 20 && pgbench -c 8 -j 2 -T 240 -P 30 && psql -c 'select count(*) from pgbench_accounts' && psql -c 'create index on pgbench_history (mtime)' && psql -c 'vacuum analyze'

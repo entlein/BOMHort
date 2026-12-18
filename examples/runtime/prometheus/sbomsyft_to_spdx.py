@@ -23,7 +23,10 @@ def package(index, artifact, created):
         value = cpe.get("cpe") if isinstance(cpe, dict) else cpe
         if value:
             refs.append({"referenceCategory": "SECURITY", "referenceType": "cpe23Type", "referenceLocator": value})
-    paths = sorted({loc["path"] for loc in artifact.get("locations") or [] if loc.get("path")})
+    paths = {loc["path"] for loc in artifact.get("locations") or [] if loc.get("path")}
+    metadata = artifact.get("metadata") or {}
+    paths |= {f["path"] for f in metadata.get("files") or [] if isinstance(f, dict) and f.get("path")}
+    paths = sorted(paths)
     entry = {
         "SPDXID": "SPDXRef-Package-%d" % index,
         "name": artifact["name"],

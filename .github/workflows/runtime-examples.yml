@@ -1,0 +1,194 @@
+name: Runtime correlation examples
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - exp/runtime-examples
+
+permissions:
+  contents: read
+
+env:
+  BOB_DAEMON_VERSION: 1.41.0-duckling262
+  BOBCTL_VERSION: v0.2.3
+  BOBCTL_SHA256: 7449e16ee451139800da45fbb0c2b3b2af5e53e24dad38160ebae8f94c2d9b40
+  BOMHORT_URL: http://127.0.0.1:18080
+  BOMHORT_VERSION: 0.8.1
+  CLICKHOUSE_OPERATOR_VERSION: 0.26.3
+  K3S_VERSION: v1.35.0+k3s1
+  K3S_INSTALLER_SHA256: c2a2643dd7c259121a876d16538844c60928de3d38ae98f22f7b95a7ffcfab9d
+  KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+
+jobs:
+  example:
+    name: ${{ matrix.example }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: cloudnative-pg
+            namespace: sim-cnpg
+            container: postgres
+            job: pgbench
+          - example: strimzi
+            namespace: sim-kafka
+            container: kafka
+            job: kafka-perf
+    env:
+      EXAMPLE: ${{ matrix.example }}
+      NS: ${{ matrix.namespace }}
+      CONTAINER: ${{ matrix.container }}
+      LOAD_JOB: ${{ matrix.job }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Install K3s with the official installer
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/install-k3s.sh" https://get.k3s.io
+          echo "$K3S_INSTALLER_SHA256  $RUNNER_TEMP/install-k3s.sh" | sha256sum -c -
+          sudo env INSTALL_K3S_VERSION="$K3S_VERSION" sh "$RUNNER_TEMP/install-k3s.sh" --write-kubeconfig-mode 644
+          for _ in $(seq 1 90); do kubectl get node "$(hostname)" > /dev/null 2>&1 && break; sleep 2; done
+          kubectl wait --for=condition=Ready "node/$(hostname)" --timeout=5m
+          for _ in $(seq 1 90); do kubectl -n kube-system get deployment/coredns > /dev/null 2>&1 && kubectl get crd helmcharts.helm.cattle.io > /dev/null 2>&1 && break; sleep 2; done
+          kubectl wait --for=condition=Established crd --all --timeout=5m
+          kubectl -n kube-system rollout status deployment/coredns --timeout=5m
+
+      - name: Install public bob-daemon with a one-minute save period
+        run: |
+          set -euo pipefail
+          helm upgrade --install bob-daemon "https://github.com/k8sstormcenter/helm-charts/releases/download/bob-daemon-$BOB_DAEMON_VERSION/bob-daemon-$BOB_DAEMON_VERSION.tgz" --namespace honey --create-namespace --set nodeAgent.config.updatePeriod=1m --wait --timeout 10m
+          kubectl -n honey rollout status daemonset/bob-daemon --timeout=10m
+          kubectl -n honey rollout status deployment/bob-keeper --timeout=10m
+
+      - name: Install the ClickHouse operator and BOMHort
+        run: |
+          set -euo pipefail
+          helm repo add altinity https://helm.altinity.com
+          helm repo update altinity
+          helm upgrade --install clickhouse-operator altinity/altinity-clickhouse-operator --version "$CLICKHOUSE_OPERATOR_VERSION" --namespace clickhouse --create-namespace --set 'configs.files.config\.yaml.watch.namespaces={bomhort}' --wait --timeout 10m
+          BOMHORT_API_KEY=$(openssl rand -hex 32)
+          echo "::add-mask::$BOMHORT_API_KEY"
+          echo "BOMHORT_API_KEY=$BOMHORT_API_KEY" >> "$GITHUB_ENV"
+          helm upgrade --install bomhort oci://ghcr.io/seebom-labs/bomhort/charts/bomhort --version "$BOMHORT_VERSION" --namespace bomhort --create-namespace --set clickhouse.password=ci-only --set apiGateway.auth.enabled=true --set apiGateway.auth.serviceToken="$BOMHORT_API_KEY" --set apiGateway.auth.apiKeys="$BOMHORT_API_KEY" --set gitSync.enabled=false --set sbomSource.writable=true --set parsingWorker.skipGitHubResolve=true --set ui.enabled=false
+          kubectl -n bomhort wait --for=condition=Complete job -l app.kubernetes.io/component=migrate --timeout=10m
+          kubectl -n bomhort wait --for=condition=Available deployment -l app.kubernetes.io/component=api-gateway --timeout=10m
+          kubectl -n bomhort port-forward service/bomhort-api-gateway 18080:80 > "$RUNNER_TEMP/bomhort-port-forward.log" 2>&1 &
+          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused "$BOMHORT_URL/readyz"
+
+      - name: Install released bobctl
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/bobctl" "https://github.com/k8sstormcenter/bob/releases/download/$BOBCTL_VERSION/bobctl-linux-amd64"
+          echo "$BOBCTL_SHA256  $RUNNER_TEMP/bobctl" | sha256sum -c -
+          sudo install -m 0755 "$RUNNER_TEMP/bobctl" /usr/local/bin/bobctl
+
+      - name: Install CloudNativePG and a PostgreSQL cluster
+        if: matrix.example == 'cloudnative-pg'
+        run: |
+          set -euo pipefail
+          kubectl apply --server-side -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.25/releases/cnpg-1.25.1.yaml
+          kubectl -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=10m
+          kubectl create namespace sim-cnpg
+          for _ in $(seq 1 30); do kubectl apply -f examples/runtime/cloudnative-pg/cluster.yaml && break; sleep 10; done
+          kubectl -n sim-cnpg wait --for=condition=Ready cluster/pg --timeout=15m
+          kubectl -n sim-cnpg get pods -o wide
+
+      - name: Install Strimzi and a single-node Kafka
+        if: matrix.example == 'strimzi'
+        run: |
+          set -euo pipefail
+          helm upgrade --install strimzi oci://quay.io/strimzi-helm/strimzi-kafka-operator --version 0.45.0 --namespace strimzi --create-namespace --set watchAnyNamespace=true --wait --timeout 10m
+          kubectl create namespace sim-kafka
+          kubectl apply -f examples/runtime/strimzi/kafka.yaml
+          kubectl -n sim-kafka wait kafka/kafka --for=condition=Ready --timeout=20m
+          kubectl -n sim-kafka get pods -o wide
+
+      - name: Drive load from a separate client
+        run: |
+          set -euo pipefail
+          kubectl apply -f "examples/runtime/$EXAMPLE/load.yaml"
+          for _ in $(seq 1 180); do ok=$(kubectl -n "$NS" get job "$LOAD_JOB" -o jsonpath='{.status.succeeded}'); bad=$(kubectl -n "$NS" get job "$LOAD_JOB" -o jsonpath='{.status.failed}'); [ -n "$ok$bad" ] && break; sleep 10; done
+          kubectl -n "$NS" logs "job/$LOAD_JOB" --tail=40
+          test "$(kubectl -n "$NS" get job "$LOAD_JOB" -o jsonpath='{.status.succeeded}')" = 1
+
+      - name: Take the learned profile
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/example"
+          mkdir -p "$work/learned"
+          sleep 150
+          kubectl -n "$NS" get runtimeprofiles.profiles.sbob -o custom-columns=NAME:.metadata.name,CONTAINER:.metadata.labels.sbob/workload-container-name,STATUS:.metadata.annotations.sbob/status,COMPLETION:.metadata.annotations.sbob/completion
+          profile=$(kubectl -n "$NS" get runtimeprofiles.profiles.sbob -l "sbob/workload-container-name=$CONTAINER" -o json | jq -r '[.items[] | select(.metadata.annotations["sbob/status"] == "ready" and .metadata.annotations["sbob/completion"] == "complete")] | sort_by(.metadata.creationTimestamp) | last | .metadata.name // empty')
+          echo "profile=$profile"
+          test -n "$profile"
+          kubectl -n "$NS" get runtimeprofiles.profiles.sbob "$profile" -o yaml > "$work/learned/runtime-observed.yaml"
+          yq -r '"execs: " + ((.spec.execs // []) | length | tostring) + ", opens: " + ((.spec.opens // []) | length | tostring) + ", syscalls: " + ((.spec.syscalls // []) | length | tostring)' "$work/learned/runtime-observed.yaml"
+          yq -r '.spec.execs[]?.path' "$work/learned/runtime-observed.yaml"
+
+      - name: Take the image SBOM bob-daemon generated
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/example"
+          image=$(yq -r .spec.imageID "$work/learned/runtime-observed.yaml")
+          echo "image=$image"
+          sbom=
+          for _ in $(seq 1 180); do sbom=$(kubectl -n honey get sbomsyfts.profiles.sbob -o json | jq -r --arg image "$image" '[.items[] | select(.metadata.annotations["sbob/image-id"] == $image and .metadata.annotations["sbob/status"] == "ready")| .metadata.name][0] // empty'); [ -n "$sbom" ] && break; sleep 5; done
+          echo "sbomsyft=$sbom"
+          kubectl -n honey get sbomsyfts.profiles.sbob -o custom-columns=NAME:.metadata.name,IMAGE:.metadata.annotations.sbob/image-id,STATUS:.metadata.annotations.sbob/status,SIZE:.metadata.annotations.sbob/resource-size
+          test -n "$sbom"
+          kubectl -n honey get sbomsyfts.profiles.sbob "$sbom" -o json | jq '.spec.syft' > "$work/image.syft.json"
+          python3 examples/runtime/prometheus/sbomsyft_to_spdx.py --syft "$work/image.syft.json" --image "$image" --output "$work/image.spdx.json"
+
+      - name: Upload the image SBOM to BOMHort and fetch its findings
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/example"
+          mkdir -p "$work/result"
+          image=$(yq -r .spec.imageID "$work/learned/runtime-observed.yaml")
+          query=$(jq -rn --arg image "$image" --arg ns "$NS" --arg project "$EXAMPLE" '"cluster=k3s&namespace=" + $ns + "&project=" + $project + "&origin=ci&image=" + ($image | @uri)')
+          curl -fsS -X POST "$BOMHORT_URL/api/v1/sboms/upload?$query" -H "X-API-Key: $BOMHORT_API_KEY" -H "X-Filename: $EXAMPLE-image.spdx.json" --data-binary "@$work/image.spdx.json"
+          echo
+          sbom_id=
+          for _ in $(seq 1 120); do sbom_id=$(curl -fsS -H "X-API-Key: $BOMHORT_API_KEY" --get --data-urlencode "digest=${image##*@}" --data-urlencode page_size=1 "$BOMHORT_URL/api/v1/sboms" | jq -r '.data[-1].sbom_id // empty'); [ -n "$sbom_id" ] && break; sleep 5; done
+          echo "sbom_id=$sbom_id"
+          test -n "$sbom_id"
+          for _ in $(seq 1 60); do curl -fsS -H "X-API-Key: $BOMHORT_API_KEY" -o "$work/result/bomhort-findings.json" "$BOMHORT_URL/api/v1/sboms/$sbom_id/vulnerabilities"; jq -e 'type == "array" and length > 0' "$work/result/bomhort-findings.json" > /dev/null && break; sleep 5; done
+          echo "BOMHort findings: $(jq length "$work/result/bomhort-findings.json")"
+
+      - name: Correlate
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/example"
+          bobctl correlate --learned "$work/learned" --sbom "$work/image.spdx.json" --vulns "$work/result/bomhort-findings.json" --out "$work/result/correlate.json" --summary "$work/result/correlate.md" --openvex "$work/result/runtime.openvex.json"
+          jq -c '.summary' "$work/result/correlate.json"
+          jq -r '.packages[] | select(.use != "not-observed") | "\(.use)\t\(.name)@\(.version)\t\(.evidence[0].kind) \(.evidence[0].path)\t\(.vulnerabilities | length)"' "$work/result/correlate.json" | sort | head -80
+          cat "$work/result/correlate.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          work="$RUNNER_TEMP/example"
+          mkdir -p "$work"
+          kubectl -n honey logs daemonset/bob-daemon -c bob-daemon --tail=-1 > "$work/bob-daemon.log" 2>&1 || true
+          kubectl -n "$NS" get runtimeprofiles.profiles.sbob -o yaml > "$work/runtimeprofiles.yaml" 2>&1 || true
+          kubectl get pods -A -o wide || true
+          tail -n 100 "$work/bob-daemon.log" || true
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-correlation-${{ matrix.example }}
+          path: ${{ runner.temp }}/example
+          if-no-files-found: warn
+          retention-days: 7

@@ -41,6 +41,14 @@ class SBOMSyftToSPDXTest(unittest.TestCase):
         self.assertNotIn("annotations", doc["packages"][3])
         self.assertEqual(len(doc["packages"]), 4)
 
+    def test_a_distro_package_names_its_installed_files(self):
+        syft = {"artifacts": [{"name": "libssl3", "version": "3.0.15-1", "purl": "pkg:deb/debian/libssl3@3.0.15-1",
+                               "locations": [{"path": "/var/lib/dpkg/status"}],
+                               "metadata": {"files": [{"path": "/usr/lib/x86_64-linux-gnu/libssl.so.3"}, {"path": "/usr/lib/x86_64-linux-gnu/libcrypto.so.3"}]}}]}
+        doc = convert(syft, self.image, "2026-12-18T00:00:00Z")
+        note = json.loads(doc["packages"][1]["annotations"][0]["comment"])
+        self.assertEqual([o["location"] for o in note["value"]], ["/usr/lib/x86_64-linux-gnu/libcrypto.so.3", "/usr/lib/x86_64-linux-gnu/libssl.so.3", "/var/lib/dpkg/status"])
+
     def test_an_image_without_digest_is_refused(self):
         with self.assertRaises(ValueError):
             convert(self.syft, "quay.io/prometheus/prometheus:v3.17.0", "2026-12-18T00:00:00Z")
